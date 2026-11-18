@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Slider } from '@/components/ui/slider'
+import { Textarea } from '@/components/ui/textarea'
 import { ModelCombobox } from '@/components/ModelCombobox'
 import { CAROUSEL_AI_MAX_SLIDES, generateCarouselInsights, type CarouselInsightResult } from '@/components/panel/NarrationAIPanel'
 import { clamp } from '@/lib/utils'
@@ -27,6 +28,7 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
   const [modelName, setModelName] = useState(() => localStorage.getItem(LS_KEY_MODEL_NAME) ?? '')
   const [title, setTitle] = useState('')
   const [artist, setArtist] = useState('')
+  const [guide, setGuide] = useState('')
   const [autoCount, setAutoCount] = useState(true)
   const [count, setCount] = useState(12)
   const [loading, setLoading] = useState(false)
@@ -46,6 +48,7 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
         apiKey: apiKey.trim(), model, image,
         count: autoCount ? null : count,
         info: { title, artist, year: '', location: '' },
+        guide,
       }))
       onClose()
     } catch (e) {
@@ -54,9 +57,10 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
     }
   }
 
+  // 點外面不關閉：避免不小心點到就丟掉填好的內容，只能按 ✕
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => !loading && onClose()}>
-      <div className="bg-card rounded-xl border border-border p-5 w-[28rem] max-w-[calc(100vw-32px)] shadow-xl max-h-[85vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+      <div className="bg-card rounded-xl border border-border p-5 w-[28rem] max-w-[calc(100vw-32px)] shadow-xl max-h-[85vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-semibold flex items-center gap-1.5"><Sparkles className="h-4 w-4 text-primary" />AI 解析隱藏意涵</h3>
           <Button variant="ghost" size="icon" className="h-6 w-6" disabled={loading} onClick={onClose}>
@@ -86,6 +90,16 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
               <Label className="mb-1 block text-xs text-muted-foreground">藝術家（選填）</Label>
               <Input value={artist} onChange={e => setArtist(e.target.value)} placeholder="例：范艾克" className="h-8 text-sm" />
             </div>
+          </div>
+          <div>
+            <Label className="mb-1 block text-xs text-muted-foreground">故事寫法參考（選填）</Label>
+            <Textarea
+              value={guide}
+              onChange={e => setGuide(e.target.value)}
+              rows={3}
+              placeholder="例：用小丑的視角來講，從他被嘲笑寫到宮廷裡沒人在乎他；結尾回到他的眼神"
+              className="text-sm"
+            />
           </div>
           <div>
             <label className="flex items-center gap-1.5 cursor-pointer">

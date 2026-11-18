@@ -123,7 +123,7 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
     <div className={`fixed inset-0 z-[90] flex items-end sm:items-center justify-center
       ${isLeaving ? 'immersive-leave' : 'immersive-enter'}`}>
       {/* Backdrop */}
-      <div className="absolute inset-0 bg-black/60" onClick={handleClose} />
+      <div className="absolute inset-0 bg-black/60" />
 
       {/* Panel */}
       <div className={`relative z-10 w-full max-w-lg mx-4 mb-4 sm:mb-0 rounded-2xl border border-border

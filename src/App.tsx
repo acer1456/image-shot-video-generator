@@ -10,6 +10,7 @@ import { CanvasSection } from '@/components/canvas/CanvasSection'
 import { EditorSidebar } from '@/components/panel/EditorSidebar'
 import { CarouselPanel } from '@/components/panel/CarouselPanel'
 import { CarouselNotesPanel } from '@/components/panel/CarouselNotesPanel'
+import { CarouselTextChatPanel } from '@/components/panel/CarouselTextChatPanel'
 import { NarrationSidebar } from '@/components/panel/NarrationSidebar'
 import type { NarrationAICameraResult, NarrationAIStoryResult } from '@/components/panel/NarrationAIPanel'
 import { ImmersiveOverlay } from '@/components/ImmersiveOverlay'
@@ -797,6 +798,9 @@ function AppInner() {
           {/* 輪播模式左欄空著：AI 解析筆記放這裡，右側欄照樣可以改字幕 */}
           {isCarousel && carousel.notesOpen && carousel.notes && (
             <CarouselNotesPanel notes={carousel.notes} onClose={() => carousel.setNotesOpen(false)} />
+          )}
+          {isCarousel && carousel.textChatOpen && (
+            <CarouselTextChatPanel carousel={carousel} hidden={carousel.notesOpen && !!carousel.notes} onChanged={triggerRedraw} />
           )}
           <CanvasSection
             isDisabled={isDisabled}

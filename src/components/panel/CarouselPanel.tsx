@@ -14,7 +14,7 @@ import { CARD_FRAMES } from '@/lib/card'
 import { CarouselInsightPanel } from '@/components/panel/CarouselInsightPanel'
 import { CarouselPreview } from '@/components/panel/CarouselPreview'
 import { normalizeCarouselNotes } from '@/lib/projectNormalize'
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Copy, Eye, Import, NotebookText, Plus, Settings, Sparkles, Trash2, Type, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Copy, Eye, Import, MessageSquareText, NotebookText, Plus, Settings, Sparkles, Trash2, Type, X } from 'lucide-react'
 import { CAROUSEL_CAPTION, type CarouselSlides } from '@/hooks/useCarouselSlides'
 
 function SlideThumbnail({ scene, index }: { scene: Scene; index: number }) {
@@ -100,6 +100,15 @@ export function CarouselPanel({
               <NotebookText className="h-4 w-4" />
             </Button>
           )}
+          <Button
+            variant="ghost" size="icon"
+            className={`h-7 w-7 ${carousel.textChatOpen && !carousel.notesOpen ? 'text-primary bg-primary/10' : ''}`}
+            title="輪播文字總覽，跟 AI 對話修改（左欄）"
+            disabled={!slides.some(s => !s.card)}
+            onClick={() => { carousel.setTextChatOpen(true); carousel.setNotesOpen(false) }}
+          >
+            <MessageSquareText className="h-4 w-4" />
+          </Button>
           <Button variant="ghost" size="icon" className="h-7 w-7" title="預覽輪播（逐張翻看）" disabled={!hasImage || !slides.length} onClick={() => setIsPreviewOpen(true)}>
             <Eye className="h-4 w-4" />
           </Button>

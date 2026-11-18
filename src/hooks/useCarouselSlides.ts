@@ -31,6 +31,8 @@ export function useCarouselSlides() {
   // AI 解析的敘事企劃／審核資料：隨專案存檔，面板開關不存
   const [notes, setNotes] = useState<CarouselNotes | null>(null)
   const [notesOpen, setNotesOpen] = useState(false)
+  // 左欄的「文字總覽・AI 修改」：只有面板上的關閉鈕會關；筆記打開時它只是暫時藏起來
+  const [textChatOpen, setTextChatOpen] = useState(false)
   // 每張底部的 IG 署名是帳號層級的設定：存在這台電腦、所有專案共用，不進專案檔
   const [credit, setCredit] = useState(() => localStorage.getItem(LS_CAROUSEL_CREDIT) ?? '')
   useEffect(() => { localStorage.setItem(LS_CAROUSEL_CREDIT, credit) }, [credit])
@@ -150,6 +152,7 @@ export function useCarouselSlides() {
     background, setBackground,
     notes, setNotes,
     notesOpen, setNotesOpen,
+    textChatOpen, setTextChatOpen,
     credit, setCredit,
     coverIndex, outroIndex, firstSlide, endSlide,
     add, addCard, updateCard, remove, duplicate, move, importFromPoints, importInsights,

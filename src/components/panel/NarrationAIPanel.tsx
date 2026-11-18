@@ -383,7 +383,8 @@ ${JSON.stringify(subtitleCues.map(cue => ({
 async function requestStructuredJson(params: {
   apiKey: string
   model: string
-  image: HTMLImageElement
+  /** 不給就是純文字請求，可以用不支援圖片的便宜模型 */
+  image?: HTMLImageElement
   prompt: string
   schema: Record<string, unknown>
   schemaName: string
@@ -409,7 +410,7 @@ async function requestStructuredJson(params: {
       messages: [{
         role: 'user',
         content: [
-          { type: 'image_url', image_url: { url: imageToDataUrl(params.image) } },
+          ...(params.image ? [{ type: 'image_url', image_url: { url: imageToDataUrl(params.image) } }] : []),
           { type: 'text', text: params.prompt },
         ],
       }],
@@ -795,13 +796,16 @@ function buildInsightSchema(count: number | null) {
 }
 
 /** count = null：張數交給 AI 依故事決定 */
-function buildInsightInstruction(info: StoryArtwork, count: number | null) {
+function buildInsightInstruction(info: StoryArtwork, count: number | null, guide = '') {
   const countRule = count
     ? `共 ${count} 張。在這個張數內安排完整的故事：不要為了湊足張數而重複內容，也不要為了縮短篇幅而犧牲故事的完整性。`
     : `依照畫作本身的故事複雜度、視覺細節與敘事節奏，自行決定最適合的張數：通常 10 張以上，故事夠豐富時最多可達 ${CAROUSEL_AI_MAX_SLIDES} 張。
 不要為了湊足張數而重複內容，也不要為了縮短篇幅而犧牲故事的完整性。`
+  const guideText = guide.trim()
+    ? `\n創作者指定的故事寫法（請照這個方向寫；與史實衝突時以史實為準，文字規則照下方要求）：\n${guide.trim()}`
+    : ''
   return DEFAULT_CAROUSEL_PROMPT
-    .replace('{{ARTWORK_INFO}}', formatArtwork(info))
+    .replace('{{ARTWORK_INFO}}', formatArtwork(info) + guideText)
     .replace('{{COUNT_RULE}}', countRule)
 }
 
@@ -838,12 +842,14 @@ export async function generateCarouselInsights(params: {
   image: HTMLImageElement
   info: StoryArtwork
   count: number | null
+  /** 創作者指定的故事寫法，當作參考寫進提示詞 */
+  guide?: string
 }): Promise<CarouselInsightResult> {
   const parsed = await requestStructuredJson({
     apiKey: params.apiKey,
     model: params.model,
     image: params.image,
-    prompt: buildInsightInstruction(params.info, params.count),
+    prompt: buildInsightInstruction(params.info, params.count, params.guide),
     schema: buildInsightSchema(params.count),
     schemaName: 'carousel_insights',
     // 最多 30 張＋企劃＋審核資料，8000 不夠
@@ -853,6 +859,88 @@ export async function generateCarouselInsights(params: {
   const result = normalizeInsights(parsed)
   if (!result.insights.length) throw new Error('AI 回傳資料不完整，缺少輪播內容')
   return result
+}
+
+// ── 輪播文字對話修改：純文字請求，不送圖、不聯網，可選便宜模型 ──
+
+export interface CarouselTextSlide { id: number; label: string; en: string; zh: string }
+export interface CarouselTextChange { id: number; en: string; zh: string }
+
+const CAROUSEL_REVISE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['reply', 'changes'],
+  properties: {
+    reply: { type: 'string' },
+    changes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'en', 'zh'],
+        properties: { id: { type: 'number' }, en: { type: 'string' }, zh: { type: 'string' } },
+      },
+    },
+  },
+}
+
+export async function reviseCarouselText(params: {
+  apiKey: string
+  model: string
+  slides: CarouselTextSlide[]
+  notes: CarouselNotes | null
+  history: Array<{ role: 'user' | 'ai'; text: string }>
+  instruction: string
+}): Promise<{ reply: string; changes: CarouselTextChange[] }> {
+  const { slides, notes, history } = params
+  const notesText = notes && (notes.plan || notes.research)
+    ? `敘事企劃與審核資料（供參考，不要直接搬進字幕）：\n${[notes.plan, notes.research].filter(Boolean).join('\n\n')}\n\n`
+    : ''
+  const prompt = `你是 Instagram 藝術輪播貼文的文案編輯。使用者會用對話告訴你怎麼修改輪播上的文字，請照指示修改。
+
+每張輪播只有兩行字：
+- en：一行英文主字幕，最多 34 個字元（含空格），不要全大寫，不可包含中文字。
+- zh：一行繁體中文副字幕，最多 18 個字，符合台灣讀者的閱讀習慣。
+- 兩行說同一件事，各自用該語言最自然的說法，不要逐字翻譯。不要換行，不要 Emoji、Hashtag、感嘆號。
+- 說人話：日常口語、寫具體的東西，不要 AI 腔。
+
+規則：
+- 只改使用者要求的部分，沒被要求的張數不要動。
+- 使用者說「輪播 N」或「第 N 張」，指的是 label 為「輪播 N」的那張。
+- 修改後整組故事要連貫；不要加入沒有根據的史實。
+- 指示不清楚或做不到時，changes 留空，在 reply 說明或提問。
+
+輸出 JSON：{ "reply": "...", "changes": [{ "id": 0, "en": "...", "zh": "..." }] }
+- reply：用繁體中文一兩句說明改了什麼。
+- changes：只列有修改的張數；id 照抄輸入的 id；en、zh 都給完整的新版本（沒改的那一行照抄原文）。
+
+${notesText}目前的輪播文字：
+${JSON.stringify(slides)}
+
+${history.length ? `先前的對話：\n${history.map(m => `${m.role === 'user' ? '使用者' : '你'}：${m.text}`).join('\n')}\n\n` : ''}使用者這次的指示：
+${params.instruction}`
+
+  const parsed = await requestStructuredJson({
+    apiKey: params.apiKey,
+    model: params.model,
+    prompt,
+    schema: CAROUSEL_REVISE_SCHEMA,
+    schemaName: 'carousel_text_revision',
+    maxTokens: 6000,
+  }) as { reply?: unknown; changes?: unknown }
+  const byId = new Map(slides.map(s => [s.id, s]))
+  return {
+    reply: String(parsed.reply ?? '').trim(),
+    // id 來自模型：只收輸入裡有的張數，並丟掉其實沒改的
+    changes: (Array.isArray(parsed.changes) ? parsed.changes : []).flatMap(item => {
+      const c = (item ?? {}) as Record<string, unknown>
+      const original = byId.get(Number(c.id))
+      if (!original) return []
+      const en = oneLine(c.en, ' ') || original.en
+      const zh = oneLine(c.zh, '') || original.zh
+      return en === original.en && zh === original.zh ? [] : [{ id: original.id, en, zh }]
+    }),
+  }
 }
 
 export function StoryExtrasView({ extras }: { extras: StoryExtras }) {
@@ -965,7 +1053,7 @@ export function NarrationAIPanel({
 
   return (
     <div className={`fixed inset-0 z-[100] flex items-end sm:items-center justify-center ${isLeaving ? 'immersive-leave' : 'immersive-enter'}`}>
-      <div className="absolute inset-0 bg-black/60" onClick={handleClose} />
+      <div className="absolute inset-0 bg-black/60" />
       <div className={`relative z-10 w-full max-w-xl mx-4 mb-4 sm:mb-0 rounded-2xl border border-border bg-card shadow-2xl ${isLeaving ? 'immersive-canvas-leave' : 'immersive-canvas-enter'}`}>
         <div className="flex items-center gap-2 px-5 pt-5 pb-4 border-b border-border rounded-t-2xl bg-card">
           <Sparkles className="h-5 w-5 text-primary" />
