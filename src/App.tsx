@@ -11,6 +11,7 @@ import { EditorSidebar } from '@/components/panel/EditorSidebar'
 import { CarouselPanel } from '@/components/panel/CarouselPanel'
 import { CarouselNotesPanel } from '@/components/panel/CarouselNotesPanel'
 import { CarouselTextChatPanel } from '@/components/panel/CarouselTextChatPanel'
+import { CarouselPastePanel } from '@/components/panel/CarouselPastePanel'
 import { NarrationSidebar } from '@/components/panel/NarrationSidebar'
 import type { NarrationAICameraResult, NarrationAIStoryResult } from '@/components/panel/NarrationAIPanel'
 import { ImmersiveOverlay } from '@/components/ImmersiveOverlay'
@@ -801,6 +802,9 @@ function AppInner() {
           )}
           {isCarousel && carousel.textChatOpen && (
             <CarouselTextChatPanel carousel={carousel} hidden={carousel.notesOpen && !!carousel.notes} onChanged={triggerRedraw} />
+          )}
+          {isCarousel && carousel.pasteOpen && (
+            <CarouselPastePanel carousel={carousel} lastCaptionStyle={store.lastCaptionStyle} hidden={carousel.notesOpen && !!carousel.notes} onChanged={triggerRedraw} />
           )}
           <CanvasSection
             isDisabled={isDisabled}

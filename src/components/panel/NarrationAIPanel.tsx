@@ -390,11 +390,12 @@ async function requestStructuredJson(params: {
   schemaName: string
   maxTokens: number
   webSearch?: boolean
+  timeoutMs?: number
 }) {
   let response: Response
   try {
     response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    signal: createAiTimeoutSignal(),
+    signal: createAiTimeoutSignal(params.timeoutMs),
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${params.apiKey.trim()}`,
@@ -440,6 +441,10 @@ async function requestStructuredJson(params: {
   }
 
   const data = await response.json()
+  // OpenRouter 開始處理後才失敗時仍回 200，錯誤放在 body 的 error
+  if (data?.error) throw new Error(data.error.message || 'AI 供應商回傳錯誤，請重試或換模型')
+  // 推理模型的思考 token 也算在 max_tokens 內，長篇輸出會被截斷成空白或半截 JSON
+  if (data.choices?.[0]?.finish_reason === 'length') throw new Error('AI 輸出超過長度上限被截斷（推理模型的思考也會佔用額度），請減少張數或換不用長推理的模型')
   const raw = String(data.choices?.[0]?.message?.content ?? '')
   if (!raw) throw new Error('AI 未回傳任何內容')
   return parseAiJsonObject<unknown>(raw, 'AI 回傳的 JSON 無法解析')
@@ -508,6 +513,9 @@ export async function generateCameraForCues(params: {
 // ── 輪播「隱藏意涵解析」：每張 = 原圖上的一個框 + 一段中文 + 英文版本 ──
 
 export const CAROUSEL_AI_MAX_SLIDES = 30
+export const CAROUSEL_AI_DEFAULT_MAX_TOKENS = 32000
+export const CAROUSEL_AI_MIN_MAX_TOKENS = 4000
+export const CAROUSEL_AI_MAX_MAX_TOKENS = 200000
 
 /** 輪播 AI 的研究提示詞（輪播的 source of truth）；輸出欄位必須與 buildInsightSchema、normalizeInsights 一致 */
 const DEFAULT_CAROUSEL_PROMPT = `你是一位頂尖的藝術史研究者、電影編劇、視覺敘事導演、文學創作者與 Instagram 藝術內容策展人。
@@ -844,6 +852,7 @@ export async function generateCarouselInsights(params: {
   count: number | null
   /** 創作者指定的故事寫法，當作參考寫進提示詞 */
   guide?: string
+  maxTokens?: number
 }): Promise<CarouselInsightResult> {
   const parsed = await requestStructuredJson({
     apiKey: params.apiKey,
@@ -852,9 +861,11 @@ export async function generateCarouselInsights(params: {
     prompt: buildInsightInstruction(params.info, params.count, params.guide),
     schema: buildInsightSchema(params.count),
     schemaName: 'carousel_insights',
-    // 最多 30 張＋企劃＋審核資料，8000 不夠
-    maxTokens: 16000,
+    // 最多 30 張＋企劃＋審核資料，推理模型的思考也算在內，16000 會被截斷
+    maxTokens: clamp(Math.round(params.maxTokens ?? CAROUSEL_AI_DEFAULT_MAX_TOKENS), CAROUSEL_AI_MIN_MAX_TOKENS, CAROUSEL_AI_MAX_MAX_TOKENS),
     webSearch: true,
+    // 聯網＋長篇輸出常超過預設 3 分鐘
+    timeoutMs: 600_000,
   })
   const result = normalizeInsights(parsed)
   if (!result.insights.length) throw new Error('AI 回傳資料不完整，缺少輪播內容')

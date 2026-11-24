@@ -33,6 +33,8 @@ export function useCarouselSlides() {
   const [notesOpen, setNotesOpen] = useState(false)
   // 左欄的「文字總覽・AI 修改」：只有面板上的關閉鈕會關；筆記打開時它只是暫時藏起來
   const [textChatOpen, setTextChatOpen] = useState(false)
+  // 左欄的「貼上文字產生輪播」
+  const [pasteOpen, setPasteOpen] = useState(false)
   // 每張底部的 IG 署名是帳號層級的設定：存在這台電腦、所有專案共用，不進專案檔
   const [credit, setCredit] = useState(() => localStorage.getItem(LS_CAROUSEL_CREDIT) ?? '')
   useEffect(() => { localStorage.setItem(LS_CAROUSEL_CREDIT, credit) }, [credit])
@@ -131,6 +133,21 @@ export function useCarouselSlides() {
     setActiveIndex(endSlide)
   }, [slides, endSlide, makeSlide])
 
+  /**
+   * 貼上文字產生輪播：已有的一般投影片照順序換字、取景不動；多出來的句子在封底前補新張（整幅畫，位置再自己調），
+   * 少了就刪掉多的那幾張，讓輪播內容和貼上的一致。
+   */
+  const applyTexts = useCallback((texts: Array<{ en: string; zh: string }>, style: Partial<CaptionData> | null) => {
+    if (!texts.length) return
+    const existing = slides.slice(firstSlide, endSlide)
+    const body = texts.map(({ en, zh }, i) => {
+      const slide = existing[i] ?? makeSlide(0.5, 0.5, 1, style)
+      return { ...slide, caption: { ...slide.caption, text: en, subtitle: zh } }
+    })
+    setSlides([...slides.slice(0, firstSlide), ...body, ...slides.slice(endSlide)])
+    setActiveIndex(firstSlide)
+  }, [slides, firstSlide, endSlide, makeSlide])
+
   const addCaption = useCallback((index: number, style: Partial<CaptionData> | null) => {
     setSlides(prev => prev.map((s, i) => {
       if (i !== index) return s
@@ -153,9 +170,10 @@ export function useCarouselSlides() {
     notes, setNotes,
     notesOpen, setNotesOpen,
     textChatOpen, setTextChatOpen,
+    pasteOpen, setPasteOpen,
     credit, setCredit,
     coverIndex, outroIndex, firstSlide, endSlide,
-    add, addCard, updateCard, remove, duplicate, move, importFromPoints, importInsights,
+    add, addCard, updateCard, remove, duplicate, move, importFromPoints, importInsights, applyTexts,
     addCaption, removeCaption,
     // 與 canvasEditorProps 同形狀的處理器
     onPointMove: (index: number, x: number, y: number) => patchSlide(index, { x: clamp(x, 0, 1), y: clamp(y, 0, 1) }),

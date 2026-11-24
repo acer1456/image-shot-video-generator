@@ -47,9 +47,9 @@ export async function fetchOpenRouterModels(apiKey: string): Promise<OpenRouterM
 
 const AI_REQUEST_TIMEOUT_MS = 180_000
 
-export function createAiTimeoutSignal(): AbortSignal | undefined {
+export function createAiTimeoutSignal(ms = AI_REQUEST_TIMEOUT_MS): AbortSignal | undefined {
   return typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-    ? AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS)
+    ? AbortSignal.timeout(ms)
     : undefined
 }
 

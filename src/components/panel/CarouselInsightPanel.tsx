@@ -6,13 +6,15 @@ import { Label } from '@/components/ui/label'
 import { Slider } from '@/components/ui/slider'
 import { Textarea } from '@/components/ui/textarea'
 import { ModelCombobox } from '@/components/ModelCombobox'
-import { CAROUSEL_AI_MAX_SLIDES, generateCarouselInsights, type CarouselInsightResult } from '@/components/panel/NarrationAIPanel'
+import { CAROUSEL_AI_DEFAULT_MAX_TOKENS, CAROUSEL_AI_MAX_MAX_TOKENS, CAROUSEL_AI_MAX_SLIDES, CAROUSEL_AI_MIN_MAX_TOKENS, generateCarouselInsights, type CarouselInsightResult } from '@/components/panel/NarrationAIPanel'
 import { clamp } from '@/lib/utils'
 
 // 與工具列 AI、旁白 AI 共用同一組 key／模型設定
 const LS_KEY_KEY = 'openrouter_api_key'
 const LS_KEY_MODEL = 'openrouter_model'
 const LS_KEY_MODEL_NAME = 'openrouter_model_name'
+const LS_KEY_MAX_TOKENS = 'carousel_ai_max_tokens'
+const clampMaxTokens = (v: number) => clamp(Math.round(v), CAROUSEL_AI_MIN_MAX_TOKENS, CAROUSEL_AI_MAX_MAX_TOKENS)
 
 interface CarouselInsightPanelProps {
   image: HTMLImageElement
@@ -31,12 +33,17 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
   const [guide, setGuide] = useState('')
   const [autoCount, setAutoCount] = useState(true)
   const [count, setCount] = useState(12)
+  const [maxTokens, setMaxTokens] = useState(() => {
+    const saved = Number(localStorage.getItem(LS_KEY_MAX_TOKENS))
+    return saved ? clampMaxTokens(saved) : CAROUSEL_AI_DEFAULT_MAX_TOKENS
+  })
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => { if (apiKey) localStorage.setItem(LS_KEY_KEY, apiKey) }, [apiKey])
   useEffect(() => { if (model) localStorage.setItem(LS_KEY_MODEL, model) }, [model])
   useEffect(() => { if (modelName) localStorage.setItem(LS_KEY_MODEL_NAME, modelName) }, [modelName])
+  useEffect(() => { localStorage.setItem(LS_KEY_MAX_TOKENS, String(maxTokens)) }, [maxTokens])
 
   async function handleGenerate() {
     if (!apiKey.trim()) { setError('請先輸入 OpenRouter API Key'); return }
@@ -49,6 +56,7 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
         count: autoCount ? null : count,
         info: { title, artist, year: '', location: '' },
         guide,
+        maxTokens,
       }))
       onClose()
     } catch (e) {
@@ -119,6 +127,23 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
             )}
           </div>
 
+          <div>
+            <Label className="mb-1 block text-xs">輸出長度上限（token）</Label>
+            <Input
+              type="number"
+              min={CAROUSEL_AI_MIN_MAX_TOKENS}
+              max={CAROUSEL_AI_MAX_MAX_TOKENS}
+              step={1000}
+              value={maxTokens}
+              onChange={e => setMaxTokens(Number(e.target.value) || 0)}
+              onBlur={() => setMaxTokens(v => clampMaxTokens(v || CAROUSEL_AI_DEFAULT_MAX_TOKENS))}
+              className="h-8 text-sm"
+            />
+            <p className="mt-1 text-[11px] text-muted-foreground leading-relaxed">
+              推理模型的思考也算在內。被截斷就調高；超過模型能處理的長度會被拒絕，再調低。範圍 {CAROUSEL_AI_MIN_MAX_TOKENS.toLocaleString()}–{CAROUSEL_AI_MAX_MAX_TOKENS.toLocaleString()}。
+            </p>
+          </div>
+
           {error && (
             <div className="flex items-start gap-2 rounded-lg bg-destructive/10 border border-destructive/20 p-2.5 text-destructive text-xs">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
@@ -128,7 +153,7 @@ export function CarouselInsightPanel({ image, onApply, onClose }: CarouselInsigh
 
           <Button className="w-full h-9 text-sm font-semibold" disabled={loading} onClick={handleGenerate}>
             {loading
-              ? <><Loader2 className="h-4 w-4 animate-spin" />研究畫作、構思分鏡⋯（約 1–3 分鐘）</>
+              ? <><Loader2 className="h-4 w-4 animate-spin" />研究畫作、構思分鏡⋯（約 1–10 分鐘）</>
               : <><Sparkles className="h-4 w-4" />{autoCount ? '產生敘事輪播' : `產生 ${count} 張輪播`}</>}
           </Button>
         </div>
