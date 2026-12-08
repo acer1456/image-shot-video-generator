@@ -411,7 +411,6 @@ export function MasterworkPickerModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-      onClick={e => { if (e.target === e.currentTarget) onClose() }}
     >
       <div
         className="relative flex flex-col bg-card border border-border rounded-xl shadow-2xl w-full max-w-5xl overflow-hidden"
