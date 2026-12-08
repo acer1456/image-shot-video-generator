@@ -5,9 +5,10 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ModelCombobox } from '@/components/ModelCombobox'
 import { createAiTimeoutSignal, isAbortError, parseAiJsonObject } from '@/lib/openrouter'
-import { CAMERA_TEMPLATES } from '@/lib/cameraTemplates'
+import { CAMERA_TEMPLATES, isSameCamera } from '@/lib/cameraTemplates'
 import { normalizeSources } from '@/lib/projectNormalize'
-import type { CarouselInsight, CarouselNotes, SubtitleCue } from '@/types'
+import { CJK_REGEX, buildDraftSubtitleCues } from '@/lib/narration'
+import type { CarouselInsight, CarouselNotes, ImageBox, SubtitleCue } from '@/types'
 
 const LS_KEY_KEY = 'openrouter_api_key'
 const LS_KEY_MODEL = 'openrouter_model'
@@ -20,6 +21,22 @@ const STORY_PAIR = {
   properties: { en: { type: 'string' }, zh: { type: 'string' } },
 }
 
+// 旁白每句：中英一對＋這句要看的取景框（一鍵影片據此配鏡頭）
+const STORY_LINE = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['en', 'zh', 'shot', 'left', 'top', 'right', 'bottom'],
+  properties: {
+    en: { type: 'string' },
+    zh: { type: 'string' },
+    shot: { type: 'string', enum: ['全景', '中景', '近景', '特寫'] },
+    left: { type: 'number' },
+    top: { type: 'number' },
+    right: { type: 'number' },
+    bottom: { type: 'number' },
+  },
+}
+
 // sourceNotes 放最前面：讓模型先整理研究結果再寫稿
 const STORY_SCHEMA = {
   type: 'object',
@@ -27,7 +44,7 @@ const STORY_SCHEMA = {
   required: ['sourceNotes', 'lines', 'altHook', 'altEnding', 'sources'],
   properties: {
     sourceNotes: { type: 'string' },
-    lines: { type: 'array', items: STORY_PAIR },
+    lines: { type: 'array', items: STORY_LINE },
     altHook: STORY_PAIR,
     altEnding: STORY_PAIR,
     sources: {
@@ -85,7 +102,7 @@ export const DEFAULT_SCRIPT_PROMPT = `請先上網研究以下畫作，再撰寫
 不得虛構人物心理、事件或隱藏故事。屬於推測的內容，請使用「可能」「可理解為」「常被視為」等保守語氣（英文用 maybe、may、is often seen as）。
 旁白提到的畫面細節，必須是圖片中真的看得到的。
 
-請將研究結果寫成一段 {{MIN_SECONDS}}–{{MAX_SECONDS}} 秒內可講完的短影音旁白。
+請將研究結果寫成一段 {{MIN_SECONDS}}–{{MAX_SECONDS}} 秒內可講完的短影音旁白。英文朗讀約每秒 2.5 個單字，全部英文句子加起來不要超過 {{MAX_WORDS}} 個單字。
 
 旁白結構：
 以一句極短、帶疑問感的 hook 開場，讓人想知道「為什麼」，但不要獵奇或誇大。
@@ -99,12 +116,21 @@ export const DEFAULT_SCRIPT_PROMPT = `請先上網研究以下畫作，再撰寫
 避免空泛語句，例如「很有張力」「引人深思」。請具體說明張力來自哪個動作、視線、距離或構圖。
 文字要自然、有節奏，避免「首先、其次、最後、總之」等制式連接詞。可加入少量口語轉折，例如「說起來」「其實」「或許」，也可穿插一兩句反問，讓旁白更像真人說話。
 
+選景（9:16 直式影片，鏡頭會依每句的框在原畫上移動、放大）：
+每句旁白都配一個框，框住這句話正在講的畫面：講到誰、哪隻手、哪個物件，框就框在那裡，而且必須真的框到它。
+第一句用全景，框住整幅畫 (0, 0, 1, 1)，讓觀眾先看到整幅畫；最後一兩句可以拉回全景收尾。
+連續幾句講同一個地方時，這幾句的框要用完全相同的數字，鏡頭才會停住；通常 2–3 句換一次畫面，重要的揭露才單獨一句換。
+相鄰的畫面盡量靠近，像鏡頭順著畫面移動，不要在畫的兩端來回跳。
+特寫的框要緊貼主體，但不要小於整幅畫的 2%。不要框沒有敘事意義的地方。
+
 輸出格式（只回傳 JSON，欄位如下）：
 - sourceNotes：來源之間的差異說明；沒有差異就寫「各來源一致」。
-- lines：旁白正文，共 {{MIN_LINES}}–{{MAX_LINES}} 句，每句一個 { "en", "zh" }：
+- lines：旁白正文，共 {{MIN_LINES}}–{{MAX_LINES}} 句，依朗讀順序排列，每句一個物件：
   - en：一句英文，盡量不超過 12 個單字。這行會被語音朗讀，不可包含任何中文字（中文人名、地名請用英文拼寫）。
   - zh：緊接的繁體中文翻譯，自然口語的台灣用語，不要生硬直譯。只當字幕顯示，不會被唸出。
-  - 例：{ "en": "Why is everyone waiting for the answer?", "zh": "為什麼大家都在等一個答案？" }
+  - shot：鏡頭類型，全景／中景／近景／特寫 擇一。
+  - left、top、right、bottom：這句的框在「原圖」上的位置，0–1 正規化座標，左上角為 (0,0)、右下角為 (1,1)。框會被放進直式 9:16 畫面並自動留一點邊。
+  - 例：{ "en": "Why is everyone waiting for the answer?", "zh": "為什麼大家都在等一個答案？", "shot": "全景", "left": 0, "top": 0, "right": 1, "bottom": 1 }
 - altHook：一句備用 hook，英文與繁體中文對照 { "en", "zh" }。
 - altEnding：一句更有力的結尾，英文與繁體中文對照 { "en", "zh" }。
 - sources：參考來源列表，每項 { "name", "url", "note" }：來源名稱、網址（沒有就留空字串）、該來源的重點，簡短即可。
@@ -192,12 +218,33 @@ function normalizePair(raw: unknown): StoryPair {
   return { en: String(pair.en ?? '').trim(), zh: String(pair.zh ?? '').trim() }
 }
 
+export interface StoryResult {
+  narrationInputText: string
+  lines: StoryPair[]
+  /** 每句旁白一個取景框，順序與 lines 相同 */
+  lineBoxes: ImageBox[]
+  extras: StoryExtras
+}
+
+function normalizeBox(raw: Record<string, unknown>): ImageBox {
+  const num = (v: unknown, fallback: number) => clamp(Number.isFinite(Number(v)) ? Number(v) : fallback, 0, 1)
+  const l = num(raw.left, 0), r = num(raw.right, 1), t = num(raw.top, 0), b = num(raw.bottom, 1)
+  return { left: Math.min(l, r), top: Math.min(t, b), right: Math.max(l, r), bottom: Math.max(t, b) }
+}
+
 // 每句英文後緊接一行中文：正是旁白欄的中英交錯格式，parseNarrationInput 會把中文掛到該句字幕
-function normalizeStoryResult(raw: unknown): { narrationInputText: string; extras: StoryExtras } {
+export function normalizeStoryResult(raw: unknown): StoryResult {
   const data = (raw ?? {}) as Record<string, unknown>
-  const lines = (Array.isArray(data.lines) ? data.lines : []).map(normalizePair).filter(line => line.en)
+  const items = (Array.isArray(data.lines) ? data.lines : [])
+    .map(item => (item ?? {}) as Record<string, unknown>)
+    // 一句只能一行：換行會讓旁白欄多出一句，和框對不上
+    .map(item => ({ line: { en: oneLine(item.en, ' '), zh: oneLine(item.zh, '') }, box: normalizeBox(item) }))
+    .filter(item => item.line.en)
+  const lines = items.map(item => item.line)
   return {
     narrationInputText: lines.map(line => (line.zh ? `${line.en}\n${line.zh}` : line.en)).join('\n'),
+    lines,
+    lineBoxes: items.map(item => item.box),
     extras: {
       sourceNotes: String(data.sourceNotes ?? '').trim(),
       altHook: normalizePair(data.altHook),
@@ -214,11 +261,6 @@ function getCueSpanDuration(cues: SubtitleCue[], index: number, narrationDuratio
     ? next.startTime
     : Math.max(narrationDuration, cue.startTime + cue.duration)
   return Math.max(0.2, endTime - cue.startTime)
-}
-
-function isSameCamera(a: { x: number; y: number; zoom: number } | null, b: { x: number; y: number; zoom: number }) {
-  if (!a) return false
-  return Math.abs(a.x - b.x) < 0.015 && Math.abs(a.y - b.y) < 0.015 && Math.abs(a.zoom - b.zoom) < 0.08
 }
 
 function normalizeMoveDuration(value: number, spanDuration: number, hasVisualMove: boolean, isFirst: boolean) {
@@ -313,16 +355,50 @@ function formatArtwork(info: StoryArtwork) {
     + (info.theme ? `\n想強調的主題：${info.theme}` : '')
 }
 
+// 每句約 2.2–3 秒（含句間停頓）；用秒數直接換算，範圍窄（例如 72–90 秒）時下限也不會超過上限
+export function storyLineRange(minSeconds: number, maxSeconds: number) {
+  const minLines = Math.max(4, Math.round(minSeconds / 3))
+  return { minLines, maxLines: Math.max(minLines, Math.round(maxSeconds / 2.2)) }
+}
+
 function buildStoryInstruction(info: StoryArtwork, minSeconds: number, maxSeconds: number, basePrompt = DEFAULT_SCRIPT_PROMPT) {
-  // ponytail: 句數照原提示詞「20–40 秒 12–18 句」的比例換算，秒數改了句數跟著縮放
-  const minLines = Math.max(4, Math.round(minSeconds * 0.6))
-  const maxLines = Math.max(minLines, Math.round(maxSeconds * 0.45))
+  const { minLines, maxLines } = storyLineRange(minSeconds, maxSeconds)
   return basePrompt
     .replace('{{ARTWORK_INFO}}', formatArtwork(info))
     .replace('{{MIN_SECONDS}}', String(minSeconds))
     .replace('{{MAX_SECONDS}}', String(maxSeconds))
+    // 每秒 2 個單字：比實際朗讀慢一點，留給句間停頓
+    .replace('{{MAX_WORDS}}', String(Math.round(maxSeconds * 2)))
     .replace('{{MIN_LINES}}', String(minLines))
     .replace('{{MAX_LINES}}', String(maxLines))
+}
+
+const boxArea = (b: ImageBox) => (b.right - b.left) * (b.bottom - b.top)
+
+/** 旁白交給語音與配鏡頭前的檢查；回傳問題清單（空＝通過），會原樣回給 AI 重寫 */
+export function checkStory(story: Pick<StoryResult, 'narrationInputText' | 'lines' | 'lineBoxes'>, maxEstimateSeconds: number): string[] {
+  if (!story.lines.length) return ['缺少旁白 lines']
+  const problems: string[] = []
+  story.lines.forEach((line, i) => {
+    if (CJK_REGEX.test(line.en)) problems.push(`第 ${i + 1} 句的 en 含中文字（en 會被語音朗讀）`)
+    if (!CJK_REGEX.test(line.zh)) problems.push(`第 ${i + 1} 句的 zh 沒有繁體中文`)
+    // 提示詞要求 12 字內；放寬到 14 才重寫，避免一兩個字就多花一次聯網研究
+    if (line.en.split(/\s+/).filter(Boolean).length > 14) problems.push(`第 ${i + 1} 句英文超過 14 個單字`)
+    if (boxArea(story.lineBoxes[i]) < 0.015) problems.push(`第 ${i + 1} 句的框太小（不到整幅畫的 1.5%）`)
+  })
+  if (boxArea(story.lineBoxes[0]) < 0.5) problems.push('第 1 句的框應該是全景（框住整幅畫 0, 0, 1, 1）')
+  // 全部都是全景＝整支影片鏡頭不動
+  if (story.lines.length >= 4 && story.lineBoxes.every(box => boxArea(box) >= 0.5)) {
+    problems.push('每一句都是全景，請替講到人物、手勢或物件的句子框出那個細節')
+  }
+  // 草稿字幕的時間就是預估長度（每字 0.4 秒、句間 0.35 秒，比 TTS 實際略慢）
+  const draft = buildDraftSubtitleCues(story.narrationInputText)
+  const last = draft[draft.length - 1]
+  const estimate = last ? last.startTime + last.duration : 0
+  if (estimate > maxEstimateSeconds) {
+    problems.push(`旁白預估約 ${Math.round(estimate)} 秒，超過上限 ${Math.round(maxEstimateSeconds)} 秒，請刪減或縮短句子`)
+  }
+  return problems
 }
 
 function buildCameraInstruction(subtitleCues: SubtitleCue[], templateId?: string) {
@@ -459,20 +535,32 @@ export async function generateStory(params: {
   minSeconds: number
   maxSeconds: number
   basePrompt?: string
-}): Promise<{ narrationInputText: string; extras: StoryExtras }> {
-  const parsed = await requestStructuredJson({
-    apiKey: params.apiKey,
-    model: params.model,
-    image: params.image,
-    prompt: buildStoryInstruction(params.info, params.minSeconds, params.maxSeconds, params.basePrompt),
-    schema: STORY_SCHEMA,
-    schemaName: 'narration_story',
-    maxTokens: 8000,
-    webSearch: true,
-  })
-  const result = normalizeStoryResult(parsed)
-  if (!result.narrationInputText) throw new Error('AI 回傳資料不完整，缺少旁白')
-  return result
+  /** 旁白預估長度上限（秒），超過就請 AI 重寫；預設最長秒數 × 1.15 */
+  maxEstimateSeconds?: number
+}): Promise<StoryResult> {
+  const prompt = buildStoryInstruction(params.info, params.minSeconds, params.maxSeconds, params.basePrompt)
+  const maxEstimate = params.maxEstimateSeconds ?? params.maxSeconds * 1.15
+  let problems = ''
+  // 只有檢查不過才重試一次（帶著問題清單）；API 錯誤直接丟出，不重花一次聯網研究
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const parsed = await requestStructuredJson({
+      apiKey: params.apiKey,
+      model: params.model,
+      image: params.image,
+      prompt: problems ? `${prompt}\n\n上一次的輸出沒有通過檢查：\n${problems}\n請修正這些問題，重新輸出完整的 JSON。` : prompt,
+      schema: STORY_SCHEMA,
+      schemaName: 'narration_story',
+      // 90 秒約 40 句，每句還帶框；推理模型的思考也算在內
+      maxTokens: 16000,
+      webSearch: true,
+      // 聯網＋長篇輸出常超過預設 3 分鐘
+      timeoutMs: 600_000,
+    })
+    const result = normalizeStoryResult(parsed)
+    problems = checkStory(result, maxEstimate).join('\n')
+    if (!problems) return result
+  }
+  throw new Error(`AI 旁白沒有通過檢查，請重試或換模型：${problems.replace(/\n/g, '；')}`)
 }
 
 // 依字幕時間軸配鏡頭（AI 配鏡頭與工具列 AI 共用）；驗證不過會帶著錯誤訊息重試一次

@@ -51,10 +51,16 @@ export interface CarouselNotes {
 
 /** AI 輪播解析的一張：原圖上的框（0–1 正規化）＋英文句＋中文翻譯 */
 export interface CarouselInsight {
-  box: { left: number; top: number; right: number; bottom: number }
+  box: ImageBox
   en: string
   zh: string
 }
+
+/** 原圖上的框，0–1 正規化，左上角 (0,0)、右下角 (1,1) */
+export interface ImageBox { left: number; top: number; right: number; bottom: number }
+
+/** 一句旁白在語音裡的起訖秒數（第一個字開口到最後一個字講完，不含句間停頓） */
+export interface LineSpan { start: number; end: number }
 
 export interface CameraPoint {
   x: number

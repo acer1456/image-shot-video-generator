@@ -1,10 +1,11 @@
 import type { MutableRefObject } from 'react'
-import type { NarrationAudioSegment, NarrationTrack, NarrationWordTimestamp, SubtitleCue } from '@/types'
+import type { LineSpan, NarrationAudioSegment, NarrationTrack, NarrationWordTimestamp, SubtitleCue } from '@/types'
 import { buildSubtitleCues, parseNarrationSpeechSegments } from '@/hooks/useheadTTS'
 import { alignWordsCtc } from '@/lib/ctcAlign'
 import type { CtcEmissions } from '@/lib/asr'
 
-const CJK_REGEX = /[㐀-鿿]/
+// 判斷一行是英文（朗讀）還是中文（字幕）；AI 旁白的檢查也用同一條，才會和解析結果一致
+export const CJK_REGEX = /[㐀-鿿]/
 
 interface NarrationInputLine {
   english: string
@@ -66,18 +67,26 @@ export function buildDraftSubtitleCues(raw: string): SubtitleCue[] {
 
 // 每個英文輸入行在 TTS 內部會被切成 1 個以上的語音片段（句尾標點、換行都會強制斷句）
 // parseNarrationSpeechSegments 是純函式，單獨對一行呼叫即可還原它在完整文本中會產生的片段數，藉此對齊 track.segments 的順序
+function groupSegmentsByLine(segments: NarrationAudioSegment[], lines: NarrationInputLine[], pauseIntensity: number) {
+  let segmentCursor = 0
+  return lines.map(line => {
+    const segCount = parseNarrationSpeechSegments(line.english, pauseIntensity).length
+    const group = segments.slice(segmentCursor, segmentCursor + segCount)
+    segmentCursor += segCount
+    return group
+  })
+}
+
 export function applyNarrationLineTranslations(
   cues: SubtitleCue[],
   segments: NarrationAudioSegment[],
   lines: NarrationInputLine[],
   pauseIntensity: number,
 ): SubtitleCue[] {
-  let segmentCursor = 0
+  const groups = groupSegmentsByLine(segments, lines, pauseIntensity)
   const ranges: Array<{ translation: string; startWord: number; endWord: number }> = []
-  for (const line of lines) {
-    const segCount = parseNarrationSpeechSegments(line.english, pauseIntensity).length
-    const group = segments.slice(segmentCursor, segmentCursor + segCount)
-    segmentCursor += segCount
+  for (const [i, line] of lines.entries()) {
+    const group = groups[i]
     if (!line.translation || !group.length) continue
     ranges.push({
       translation: line.translation,
@@ -92,6 +101,16 @@ export function applyNarrationLineTranslations(
   })
 }
 
+/** TTS 路徑每句的語音起訖（不含句尾停頓）；有一句對不到語音片段就回空陣列，呼叫端當成句數不符 */
+export function getTtsLineSpans(track: NarrationTrack, lines: NarrationInputLine[]): LineSpan[] {
+  const groups = groupSegmentsByLine(track.segments, lines, track.pauseIntensity)
+  if (groups.some(group => !group.length)) return []
+  return groups.map(group => {
+    const last = group[group.length - 1]
+    return { start: track.startTime + group[0].startTime, end: track.startTime + last.startTime + last.duration }
+  })
+}
+
 // 上傳音訊路徑：用 wav2vec2 CTC 對已知稿子做強制對齊（每個字都由聲學證據定位，
 // 不做內插），再交給 TTS 那條路徑同一個 buildSubtitleCues 產生字幕 ——
 // 斷句與外觀因此與生成的旁白完全一致。
@@ -102,7 +121,7 @@ export function buildUploadedNarration(
   audioData: Float32Array,
   sampleRate: number,
   ctc: CtcEmissions,
-): { track: NarrationTrack; cues: SubtitleCue[]; score: number } {
+): { track: NarrationTrack; cues: SubtitleCue[]; score: number; lineSpans: LineSpan[] } {
   const { lines } = parseNarrationInput(raw)
   const duration = audioData.length / sampleRate
   const narrationId = crypto.randomUUID()
@@ -172,7 +191,17 @@ export function buildUploadedNarration(
     translation: lines[wordLine[cue.wordStartIndex]]?.translation ?? '',
   }))
 
-  return { track, cues, score }
+  // 每句第一個字開口到最後一個字講完：一鍵影片據此排鏡頭，句間停頓留給鏡頭移動
+  const lineSpans = lines.map((_, i) => {
+    const first = words[wordLine.indexOf(i)]
+    const last = words[wordLine.lastIndexOf(i)]
+    return {
+      start: first?.startTime ?? bounds[i],
+      end: last ? last.startTime + last.duration : bounds[i + 1],
+    }
+  })
+
+  return { track, cues, score, lineSpans }
 }
 
 // 已有字幕時：只放入音訊、不做辨識也不動字幕。

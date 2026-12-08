@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
 import {
   ArrowDown, ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, Camera,
   ChevronLeft, ChevronRight, FileText, Languages, Loader2, Mic, Pause, Play, SlidersHorizontal, Upload,
@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Slider } from '@/components/ui/slider'
 import { ModelCombobox } from '@/components/ModelCombobox'
-import type { NarrationTrack, SubtitleCue, SubtitleStyle } from '@/types'
+import type { LineSpan, NarrationTrack, SubtitleCue, SubtitleStyle } from '@/types'
 import { DEFAULT_SUBTITLE_STYLE } from '@/types'
 import { clampPauseIntensity, useheadTTS } from '@/hooks/useheadTTS'
 import { DEFAULT_NARRATION_TRANSLATION_MODEL, translateNarrationCues } from '@/lib/openrouter'
@@ -17,7 +17,7 @@ import {
   type NarrationAIMode,
   type NarrationAIStoryResult,
 } from '@/components/panel/NarrationAIPanel'
-import { applyNarrationLineTranslations, buildAudioOnlyNarration, buildDraftSubtitleCues, buildUploadedNarration, createNarrationMixdown, getNarrationDuration, isDraftCue, parseNarrationInput, shiftSubtitleCues } from '@/lib/narration'
+import { applyNarrationLineTranslations, buildAudioOnlyNarration, buildDraftSubtitleCues, buildUploadedNarration, createNarrationMixdown, getNarrationDuration, getTtsLineSpans, isDraftCue, parseNarrationInput, shiftSubtitleCues } from '@/lib/narration'
 import { decodeAudioFile } from '@/lib/audioCodec'
 import { getCtcEmissions } from '@/lib/asr'
 
@@ -32,6 +32,15 @@ const PAUSE_LABELS = ['關閉', '很短', '短', '自然', '明顯', '偏慢', '
 
 const LS_TRANSLATION_MODEL = 'narration_translation_model'
 const LS_TRANSLATION_MODEL_NAME = 'narration_translation_model_name'
+
+/** 語音做完的結果：duration 秒數，notice 要給使用者看的訊息（空字串＝沒有） */
+export interface NarrationAudioResult { duration: number; notice: string }
+
+/** 一鍵影片用：text 由呼叫端直接給（剛填入的旁白還沒 re-render 進來），字幕一律依語音重建；失敗會丟出錯誤 */
+export interface NarrationSidebarHandle {
+  speak: (text: string) => Promise<NarrationAudioResult>
+  alignUpload: (file: File, text: string) => Promise<NarrationAudioResult>
+}
 
 export interface NarrationSidebarProps {
   track: NarrationTrack | null
@@ -48,6 +57,9 @@ export interface NarrationSidebarProps {
   onApplyStyleToCameraCaption?: (style: SubtitleStyle) => void
   collapsed: boolean
   onToggleCollapse: () => void
+  /** 字幕依語音的真實時間重建後呼叫（TTS 或上傳對齊）；回傳要顯示的訊息 */
+  onNarrationTimed?: (spans: LineSpan[], audioEnd: number) => string
+  ref?: Ref<NarrationSidebarHandle>
 }
 
 function formatSecs(s: number) {
@@ -117,7 +129,7 @@ export function NarrationSidebar({
   activeSubtitleId, onActiveSubtitleIdChange,
   inputText, onInputTextChange,
   image, onApplyAiStory, onApplyAiCamera, onApplyStyleToCameraCaption,
-  collapsed, onToggleCollapse,
+  collapsed, onToggleCollapse, onNarrationTimed, ref,
 }: NarrationSidebarProps) {
   const { generate, cancel, status, voices } = useheadTTS()
   const [voice, setVoice] = useState(track?.voice ?? 'af_heart')
@@ -131,6 +143,7 @@ export function NarrationSidebar({
   }, [subtitleCues])
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploadStatus, setUploadStatus] = useState('')
+  const [timingNotice, setTimingNotice] = useState('')
   const [subtitleOffset, setSubtitleOffset] = useState(0)
   const [showSubtitleStyle, setShowSubtitleStyle] = useState(false)
   const [aiPanelMode, setAiPanelMode] = useState<NarrationAIMode | null>(null)
@@ -179,34 +192,49 @@ export function NarrationSidebar({
     setTranslationModelName(name)
   }, [])
 
+  // 一鍵影片配鏡頭：字幕換成真實時間時回報每句起訖，App 有待用的 AI 選景就換成鏡頭
+  const reportTiming = useCallback((spans: LineSpan[], audioEnd: number) => {
+    const notice = onNarrationTimed?.(spans, audioEnd) ?? ''
+    setTimingNotice(notice)
+    return notice
+  }, [onNarrationTimed])
+
+  // 產生語音：旁白欄的「生成」與一鍵影片共用；失敗會丟出（狀態文字由 useheadTTS 顯示）
+  const speak = useCallback(async (text: string, rebuildSubtitles: boolean): Promise<NarrationAudioResult> => {
+    releasePlaybackAudio()
+    setTimingNotice('')
+    onTrackChange(null)
+    if (rebuildSubtitles) onActiveSubtitleIdChange(null)
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    const { ttsText, lines } = parseNarrationInput(text)
+    const result = await generate(ttsText, voice, speed, pauseIntensity)
+    onTrackChange(result.track)
+    let notice = ''
+    if (rebuildSubtitles) {
+      const cues = applyNarrationLineTranslations(result.subtitleCues, result.track.segments, lines, pauseIntensity)
+      onSubtitleCuesChange(cues)
+      onActiveSubtitleIdChange(cues[0]?.id ?? null)
+      notice = reportTiming(getTtsLineSpans(result.track, lines), result.track.startTime + result.track.duration)
+    }
+    setShowPrompt(false)
+    return { duration: result.track.duration, notice }
+  }, [generate, onActiveSubtitleIdChange, onSubtitleCuesChange, onTrackChange, pauseIntensity, releasePlaybackAudio, reportTiming, speed, voice])
+
   const handleGenerate = useCallback(async () => {
     const trimmed = inputText.trim()
     if (!trimmed || isGenerating) return
-    releasePlaybackAudio()
-    // 沒字幕或只有 AI 草稿字幕 → 用語音的真實時間重建；草稿留到成功才換掉，失敗不會不見
-    const shouldCreateSubtitles = subtitleCues.every(isDraftCue)
-    onTrackChange(null)
-    if (shouldCreateSubtitles) onActiveSubtitleIdChange(null)
     try {
-      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
-      const { ttsText, lines } = parseNarrationInput(trimmed)
-      const result = await generate(ttsText, voice, speed, pauseIntensity)
-      onTrackChange(result.track)
-      if (shouldCreateSubtitles) {
-        const cues = applyNarrationLineTranslations(result.subtitleCues, result.track.segments, lines, pauseIntensity)
-        onSubtitleCuesChange(cues)
-        onActiveSubtitleIdChange(cues[0]?.id ?? null)
-      }
-      setShowPrompt(false)
+      // 沒字幕或只有 AI 草稿字幕 → 用語音的真實時間重建；草稿留到成功才換掉，失敗不會不見
+      await speak(trimmed, subtitleCues.every(isDraftCue))
     } catch {
       // useheadTTS owns the visible status text.
     }
-  }, [generate, inputText, isGenerating, onActiveSubtitleIdChange, onSubtitleCuesChange, onTrackChange, pauseIntensity, releasePlaybackAudio, speed, subtitleCues, voice])
+  }, [inputText, isGenerating, speak, subtitleCues])
 
-  const handleUploadAudio = useCallback(async (file: File) => {
-    const trimmed = inputText.trim()
-    if (!trimmed || uploadStatus) return
+  // 上傳語音：旁白欄與一鍵影片共用；forceAlign 一律對齊重建字幕（一鍵影片剛填入草稿，這裡的字幕可能還沒更新）
+  const alignUpload = useCallback(async (file: File, text: string, forceAlign: boolean): Promise<NarrationAudioResult> => {
     setUploadError(null)
+    setTimingNotice('')
     releasePlaybackAudio()
     let audioData: Float32Array
     let sampleRate: number
@@ -217,23 +245,22 @@ export function NarrationSidebar({
       sampleRate = decoded.sampleRate
     } catch {
       setUploadStatus('')
-      setUploadError('音訊解碼失敗，請改用 mp3 / wav / m4a')
-      return
+      throw new Error('音訊解碼失敗，請改用 mp3 / wav / m4a')
     }
     try {
       // 已有字幕：只放入音訊，不辨識、不動現有字幕（AI 草稿字幕不算，照樣對齊換成真實時間）
-      if (subtitleCues.some(cue => !isDraftCue(cue))) {
+      if (!forceAlign && subtitleCues.some(cue => !isDraftCue(cue))) {
         setUploadStatus('載入音訊…')
-        onTrackChange(buildAudioOnlyNarration(trimmed, audioData, sampleRate, subtitleCues))
+        onTrackChange(buildAudioOnlyNarration(text, audioData, sampleRate, subtitleCues))
         setShowPrompt(false)
-        return
+        return { duration: audioData.length / sampleRate, notice: '' }
       }
       const ctc = await getCtcEmissions(audioData, sampleRate, (stage, ratio) => {
         setUploadStatus(stage === 'model'
           ? `下載對齊模型… ${Math.round(ratio * 100)}%`
           : `分析音訊… ${Math.round(ratio * 100)}%`)
       })
-      const { track: uploaded, cues, score } = buildUploadedNarration(trimmed, audioData, sampleRate, ctc)
+      const { track: uploaded, cues, score, lineSpans } = buildUploadedNarration(text, audioData, sampleRate, ctc)
       onTrackChange(uploaded)
       onSubtitleCuesChange(cues)
       onActiveSubtitleIdChange(cues[0]?.id ?? null)
@@ -241,16 +268,32 @@ export function NarrationSidebar({
       setSubtitleOffset(0)
       // 門檻由 ctcAlign.probe.mts 在真實語音上實測校準：
       // 稿子正確 ≈ -0.72，稿子完全不符 ≈ -2.88。取 -2 可清楚分開兩者。
-      if (score < -2) {
-        setUploadError('音訊與稿子對不太起來，字幕時間可能不準 —— 請確認兩者內容一致')
-      }
+      const mismatch = score < -2 ? '音訊與稿子對不太起來，字幕時間可能不準 —— 請確認兩者內容一致' : ''
+      if (mismatch) setUploadError(mismatch)
+      const notice = reportTiming(lineSpans, uploaded.startTime + uploaded.duration)
+      return { duration: uploaded.duration, notice: [mismatch, notice].filter(Boolean).join('\n') }
     } catch {
       // 不靜默退回估算時間：那正是使用者說「差太多、等於要大改」的結果
-      setUploadError('對齊失敗，請確認網路連線後重試')
+      throw new Error('對齊失敗，請確認網路連線後重試')
     } finally {
       setUploadStatus('')
     }
-  }, [inputText, onActiveSubtitleIdChange, onSubtitleCuesChange, onTrackChange, releasePlaybackAudio, subtitleCues, uploadStatus])
+  }, [onActiveSubtitleIdChange, onSubtitleCuesChange, onTrackChange, releasePlaybackAudio, reportTiming, subtitleCues])
+
+  const handleUploadAudio = useCallback(async (file: File) => {
+    const trimmed = inputText.trim()
+    if (!trimmed || uploadStatus) return
+    try {
+      await alignUpload(file, trimmed, false)
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : '對齊失敗，請確認網路連線後重試')
+    }
+  }, [alignUpload, inputText, uploadStatus])
+
+  useImperativeHandle(ref, () => ({
+    speak: text => speak(text, true),
+    alignUpload: (file, text) => alignUpload(file, text, true),
+  }), [alignUpload, speak])
 
   const handlePlayPause = useCallback(() => {
     if (!track) return
@@ -564,6 +607,11 @@ export function NarrationSidebar({
       {!showPrompt && statusNode && (
         <div className="px-3 py-2 border-b border-border flex-shrink-0">
           {statusNode}
+        </div>
+      )}
+      {timingNotice && (
+        <div className="px-3 py-2 border-b border-border flex-shrink-0 text-[11px] text-muted-foreground leading-snug">
+          {timingNotice}
         </div>
       )}
       {showPrompt && track && (

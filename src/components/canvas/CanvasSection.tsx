@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import CanvasEditor from '@/components/canvas/CanvasEditor'
 import { Switch } from '@/components/ui/switch'
-import { Hand, Maximize2, Paintbrush, SlidersHorizontal } from 'lucide-react'
+import { Eraser, Hand, Maximize2, Paintbrush, SlidersHorizontal } from 'lucide-react'
 import type { ActiveTab, SafeAreaVisibility } from '@/types'
 
 type CanvasEditorProps = React.ComponentPropsWithoutRef<typeof CanvasEditor>
@@ -31,6 +31,8 @@ interface CanvasSectionProps {
     val: boolean
   ) => void
   onMosaicPaintModeChange: (value: boolean) => void
+  hasMosaic: boolean
+  onClearMosaic: () => void
   safeAreaVisibility: SafeAreaVisibility
   onSafeAreaChange: (key: keyof SafeAreaVisibility, val: boolean) => void
   /** 平台安全區預覽只對 9:16 影片有意義；輪播模式關掉 */
@@ -43,7 +45,7 @@ export function CanvasSection({
   onOpenImmersiveMode,
   showAllPoints, onlyActiveBox, showCaptionBox, showGuidesInPreview,
   showNarrationInOutput, showCameraCaptionsInOutput, showMosaicInOutput,
-  isMosaicPaintMode, onToggle, onMosaicPaintModeChange,
+  isMosaicPaintMode, onToggle, onMosaicPaintModeChange, hasMosaic, onClearMosaic,
   safeAreaVisibility, onSafeAreaChange,
   showPlatformPreview = true,
   canvasEditorProps,
@@ -207,6 +209,12 @@ export function CanvasSection({
             }`}
             title={isMosaicPaintMode ? '關閉馬賽克塗抹' : '開啟馬賽克塗抹'}
           ><Paintbrush className="h-3 w-3" /></button>
+          <button
+            onClick={onClearMosaic}
+            disabled={isDisabled || !hasMosaic}
+            className="h-6 w-6 flex items-center justify-center rounded-md hover:bg-muted transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-muted-foreground"
+            title="清除所有馬賽克（可復原）"
+          ><Eraser className="h-3 w-3" /></button>
           <div className="w-px h-3.5 bg-border/60 mx-0.5" />
           <button
             onClick={() => zoom(-SCALE_STEP)}

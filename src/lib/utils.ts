@@ -8,6 +8,8 @@ export function cn(...inputs: ClassValue[]) {
 export const OUTPUT_W = 1080
 export const OUTPUT_H = 1920
 export const OUTPUT_RATIO = OUTPUT_W / OUTPUT_H
+/** 一鍵產生影片的長度上限（秒） */
+export const VIDEO_MAX_SECONDS = 90
 export const DEFAULT_FONT = 'Noto Sans TC, Microsoft JhengHei, sans-serif'
 
 export function clamp(value: number, min: number, max: number) {

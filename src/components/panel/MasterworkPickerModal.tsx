@@ -292,7 +292,7 @@ function SkeletonCard() {
 interface MasterworkPickerModalProps {
   open: boolean
   onClose: () => void
-  onSelectImage: (imageUrl: string, title: string) => void
+  onSelectImage: (artwork: Artwork) => void
 }
 
 export function MasterworkPickerModal({
@@ -400,7 +400,7 @@ export function MasterworkPickerModal({
   }, [activeSourceId, searchQuery, activeCategoryId, fetchFresh])
 
   const handleUseArtwork = useCallback((artwork: Artwork) => {
-    onSelectImage(artwork.imageUrl, artwork.title)
+    onSelectImage(artwork)
     onClose()
   }, [onSelectImage, onClose])
 

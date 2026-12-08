@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, type RefObject } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -7,21 +7,31 @@ import { Select } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { ModelCombobox } from '@/components/ModelCombobox'
 import {
-  DEFAULT_SCRIPT_PROMPT, StoryExtrasView, generateCameraForCues, generateStory,
-  type NarrationAICameraResult, type StoryExtras,
+  DEFAULT_SCRIPT_PROMPT, StoryExtrasView, generateStory,
+  type StoryArtwork, type StoryExtras, type StoryResult,
 } from '@/components/panel/NarrationAIPanel'
-import { buildDraftSubtitleCues } from '@/lib/narration'
-import type { SubtitleCue } from '@/types'
-import { Sparkles, X, Eye, EyeOff, AlertCircle, CheckCircle2, Loader2, FileText, RotateCcw } from 'lucide-react'
+import type { NarrationAudioResult, NarrationSidebarHandle } from '@/components/panel/NarrationSidebar'
+import { buildDraftSubtitleCues, parseNarrationInput } from '@/lib/narration'
+import { VIDEO_MAX_SECONDS, clamp } from '@/lib/utils'
+import type { ImageBox, SubtitleCue } from '@/types'
+import { Sparkles, X, Eye, EyeOff, AlertCircle, CheckCircle2, Loader2, FileText, RotateCcw, Upload, Copy } from 'lucide-react'
 
 const LS_KEY_KEY        = 'openrouter_api_key'
 const LS_KEY_MODEL      = 'openrouter_model'
 const LS_KEY_MODEL_NAME = 'openrouter_model_name'
-// v3：預設 Prompt 改為研究提示詞（與左側旁白欄共用）；舊 key 存的是舊版分鏡 Prompt 全文，沿用會蓋掉新預設
-const LS_KEY_CUSTOM_PROMPT = 'openrouter_custom_prompt_v3'
-// ponytail: 工具列沒有秒數欄位，固定用研究提示詞的 20–40 秒；要可調再加欄位
-const STORY_MIN_SECONDS = 20
-const STORY_MAX_SECONDS = 40
+// v4：研究提示詞多了每句的取景框；舊 key 存的自訂 Prompt 沒有框的寫法，沿用會讓一鍵影片配不出鏡頭
+const LS_KEY_CUSTOM_PROMPT = 'openrouter_custom_prompt_v4'
+const LS_KEY_SECONDS = 'one_click_video_seconds'
+const LS_KEY_VOICE_SOURCE = 'one_click_video_voice_source'
+const MIN_VIDEO_SECONDS = 15
+const DEFAULT_VIDEO_SECONDS = 40
+const clampSeconds = (v: number) => clamp(Math.round(v), MIN_VIDEO_SECONDS, VIDEO_MAX_SECONDS)
+
+type VoiceSource = 'tts' | 'upload'
+const VOICE_SOURCE_OPTS: { value: VoiceSource; label: string }[] = [
+  { value: 'tts', label: 'HeadTTS 自動配音' },
+  { value: 'upload', label: '自己上傳語音' },
+]
 
 const VISUAL_DESC_OPTS: { value: string; label: string }[] = [
   { value: '人物肖像為主，面部表情、眼神與手勢細節突出，背景簡潔', label: '人物肖像' },
@@ -43,16 +53,19 @@ const THEME_OPTS = [
 
 interface AiGeneratePanelProps {
   image: HTMLImageElement | null
-  // 旁白先套用（含時間軸草稿字幕），配鏡頭失敗時研究好的旁白也不會丟
-  onNarration: (narrationText: string, cues: SubtitleCue[]) => void
-  onCamera: (result: NarrationAICameraResult) => void
+  /** 名畫庫選的畫作資訊，預填表單 */
+  artwork: StoryArtwork | null
+  /** 旁白欄：一鍵影片用它產生語音或對齊上傳的錄音（和旁白欄按鈕同一套流程） */
+  narration: RefObject<NarrationSidebarHandle | null>
+  // 旁白先套用（含時間軸草稿字幕），每句的框等語音完成才換成鏡頭；語音失敗時研究好的旁白也不會丟
+  onNarration: (narrationText: string, cues: SubtitleCue[], lineBoxes: ImageBox[]) => void
   onClose: () => void
 }
 
 type Status = 'idle' | 'loading' | 'success' | 'error'
 
 // ── Main Panel ────────────────────────────────────────────────────────────────────────────
-export default function AiGeneratePanel({ image, onNarration, onCamera, onClose }: AiGeneratePanelProps) {
+export default function AiGeneratePanel({ image, artwork, narration, onNarration, onClose }: AiGeneratePanelProps) {
   const [apiKey, setApiKey]       = useState(() => localStorage.getItem(LS_KEY_KEY)       ?? '')
   const [model, setModel]         = useState(() => localStorage.getItem(LS_KEY_MODEL)     ?? '')
   const [modelName, setModelName] = useState(() => localStorage.getItem(LS_KEY_MODEL_NAME) ?? '')
@@ -65,11 +78,17 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
   const [isLeaving, setIsLeaving] = useState(false)
   const [showPrompt, setShowPrompt] = useState(false)
   const [unknownPainting, setUnknownPainting] = useState(false)
-  // 畫作資訊
-  const [paintTitle, setPaintTitle]             = useState('')
-  const [paintYear, setPaintYear]               = useState('')
-  const [paintArtist, setPaintArtist]           = useState('')
-  const [paintCollection, setPaintCollection]   = useState('')
+  const [seconds, setSeconds] = useState(() => clampSeconds(Number(localStorage.getItem(LS_KEY_SECONDS)) || DEFAULT_VIDEO_SECONDS))
+  const [voiceSource, setVoiceSource] = useState<VoiceSource>(() => localStorage.getItem(LS_KEY_VOICE_SOURCE) === 'upload' ? 'upload' : 'tts')
+  // 這次產生的旁白稿：上傳的錄音要照這份對齊
+  const [storyText, setStoryText] = useState('')
+  const [notice, setNotice]       = useState('')
+  const [copied, setCopied]       = useState(false)
+  // 畫作資訊（名畫庫選的會自動帶入）
+  const [paintTitle, setPaintTitle]             = useState(artwork?.title ?? '')
+  const [paintYear, setPaintYear]               = useState(artwork?.year ?? '')
+  const [paintArtist, setPaintArtist]           = useState(artwork?.artist ?? '')
+  const [paintCollection, setPaintCollection]   = useState(artwork?.location ?? '')
   const [paintVisualSel, setPaintVisualSel]     = useState('')
   const [paintVisualCustom, setPaintVisualCustom] = useState('')
   const [paintTheme, setPaintTheme]             = useState('')
@@ -77,6 +96,8 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
   useEffect(() => { if (apiKey)    localStorage.setItem(LS_KEY_KEY,        apiKey)    }, [apiKey])
   useEffect(() => { if (model)     localStorage.setItem(LS_KEY_MODEL,      model)     }, [model])
   useEffect(() => { if (modelName) localStorage.setItem(LS_KEY_MODEL_NAME, modelName) }, [modelName])
+  useEffect(() => { localStorage.setItem(LS_KEY_SECONDS, String(clampSeconds(seconds))) }, [seconds])
+  useEffect(() => { localStorage.setItem(LS_KEY_VOICE_SOURCE, voiceSource) }, [voiceSource])
 
   function handleClose() {
     setIsLeaving(true)
@@ -87,8 +108,15 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
     if (!apiKey.trim()) { setErrorMsg('請先輸入 OpenRouter API Key'); setStatus('error'); return }
     if (!model)         { setErrorMsg('請先選擇 AI 模型');              setStatus('error'); return }
     if (!image)         { setErrorMsg('請先上傳圖片');                   setStatus('error'); return }
+    // 語音要靠旁白欄產生；輪播模式沒有旁白欄，先擋下來，免得白花一次聯網研究
+    if (!narration.current) { setErrorMsg('一鍵產生影片要在影片模式使用，請先切回影片模式'); setStatus('error'); return }
+    const target = clampSeconds(seconds)
+    setSeconds(target)
     setStatus('loading')
     setErrorMsg('')
+    setNotice('')
+    setStoryText('')
+    setExtras(null)
     const info = unknownPainting ? { title: '', artist: '', year: '', location: '' } : {
       title: paintTitle,
       artist: paintArtist,
@@ -97,27 +125,65 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
       visualDescription: paintVisualSel === '__custom__' ? paintVisualCustom : paintVisualSel,
       theme: paintTheme,
     }
-    let narrationApplied = false
+    let story: StoryResult
     try {
-      setLoadingText('上網研究畫作並撰寫中英旁白⋯')
-      const story = await generateStory({
+      setLoadingText('上網研究畫作、撰寫中英旁白並選景⋯（約 1–5 分鐘）')
+      story = await generateStory({
         apiKey: apiKey.trim(), model, image, info,
-        minSeconds: STORY_MIN_SECONDS, maxSeconds: STORY_MAX_SECONDS, basePrompt: customPrompt,
+        minSeconds: Math.round(target * 0.8), maxSeconds: target, basePrompt: customPrompt,
+        maxEstimateSeconds: Math.min(target * 1.15, VIDEO_MAX_SECONDS),
       })
-      const cues = buildDraftSubtitleCues(story.narrationInputText)
-      onNarration(story.narrationInputText, cues)
-      narrationApplied = true
-      setExtras(story.extras)
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : '未知錯誤')
+      setStatus('error')
+      return
+    }
+    onNarration(story.narrationInputText, buildDraftSubtitleCues(story.narrationInputText), story.lineBoxes)
+    setStoryText(story.narrationInputText)
+    setExtras(story.extras)
+    // 上傳模式停在這裡等錄音；HeadTTS 直接接著配音
+    if (voiceSource === 'upload') { setStatus('idle'); return }
+    await runVoice('用 HeadTTS 產生語音⋯（第一次要下載語音模型）', handle => handle.speak(story.narrationInputText),
+      msg => `旁白已填入左側旁白欄，但產生語音失敗：${msg}（可在旁白欄按「生成」重試，完成後一樣會自動配鏡頭）`)
+  }
 
-      setLoadingText('依旁白字幕配置鏡頭⋯')
-      onCamera(await generateCameraForCues({ apiKey: apiKey.trim(), model, image, cues, narrationDuration: 0 }))
+  // 語音完成時旁白欄會回報每句的真實時間，App 依 AI 選景配好鏡頭
+  async function runVoice(text: string, task: (handle: NarrationSidebarHandle) => Promise<NarrationAudioResult>, failMessage: (msg: string) => string) {
+    const handle = narration.current
+    if (!handle) { setErrorMsg('找不到旁白欄，請先切回影片模式'); setStatus('error'); return }
+    setStatus('loading')
+    setErrorMsg('')
+    setLoadingText(text)
+    try {
+      const result = await task(handle)
+      const tooLong = result.duration > VIDEO_MAX_SECONDS
+        ? `語音長 ${result.duration.toFixed(1)} 秒，超過 ${VIDEO_MAX_SECONDS} 秒上限：請刪減句子或加快語速後重新產生語音`
+        : ''
+      setNotice([result.notice, tooLong].filter(Boolean).join('\n'))
       setStatus('success')
     } catch (e) {
-      const msg = e instanceof Error ? e.message : '未知錯誤'
-      setErrorMsg(narrationApplied ? `旁白已填入左側旁白欄，但配鏡頭失敗：${msg}（可在旁白欄用「AI 配鏡頭」重試）` : msg)
+      setErrorMsg(failMessage(e instanceof Error ? e.message : '未知錯誤'))
       setStatus('error')
     }
   }
+
+  function handleUpload(file: File) {
+    void runVoice('對齊錄音與字幕⋯（第一次要下載對齊模型）', handle => handle.alignUpload(file, storyText),
+      msg => `${msg}（可以重新上傳）`)
+  }
+
+  async function handleCopyScript() {
+    try {
+      await navigator.clipboard.writeText(parseNarrationInput(storyText).ttsText)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      setErrorMsg('無法複製，請到左側旁白欄手動複製英文行')
+      setStatus('error')
+    }
+  }
+
+  const awaitingUpload = !!storyText && voiceSource === 'upload' && status !== 'success'
 
   return (
     <div className={`fixed inset-0 z-[90] flex items-end sm:items-center justify-center
@@ -133,7 +199,7 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
         {/* Header */}
         <div className="flex items-center gap-2 px-5 pt-5 pb-4 border-b border-border rounded-t-2xl bg-card">
           <Sparkles className="h-5 w-5 text-primary" />
-          <h2 className="font-bold text-base flex-1">AI 自動產生內容</h2>
+          <h2 className="font-bold text-base flex-1">AI 一鍵產生影片</h2>
           <button onClick={() => setShowPrompt(v => !v)} title="查看目前 Prompt"
             className={`h-7 w-7 rounded-full flex items-center justify-center hover:bg-muted transition-colors ${showPrompt ? 'text-primary' : 'text-muted-foreground'}`}>
             <FileText className="h-4 w-4" />
@@ -174,7 +240,7 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
           )}
 
           <p className="text-xs text-muted-foreground leading-relaxed">
-            AI 會先上網研究畫作（聯網搜尋另計少量費用），依研究提示詞寫出中英旁白，填入左側旁白欄與時間軸字幕，再依字幕配置鏡頭路徑。需要{' '}
+            AI 會先上網研究畫作（聯網搜尋另計少量費用），寫出中英旁白並替每句選好要看的位置；接著用 HeadTTS 配音或上傳你的錄音，再依語音的真實時間配好鏡頭，停在預覽讓你確認。需要{' '}
             <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer"
               className="text-primary underline underline-offset-2">OpenRouter API Key</a>。
           </p>
@@ -283,6 +349,82 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
             </>)}
           </div>
 
+          <Separator />
+
+          {/* 影片長度與語音來源 */}
+          <div className="flex flex-col gap-3">
+            <div>
+              <Label className="mb-1.5 block text-sm">影片長度（秒）</Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min={MIN_VIDEO_SECONDS}
+                  max={VIDEO_MAX_SECONDS}
+                  step={5}
+                  value={seconds}
+                  onChange={e => setSeconds(Number(e.target.value) || 0)}
+                  onBlur={() => setSeconds(v => clampSeconds(v || DEFAULT_VIDEO_SECONDS))}
+                  disabled={status === 'loading'}
+                  className="h-8 w-24 text-sm"
+                />
+                <span className="text-xs text-muted-foreground">{MIN_VIDEO_SECONDS}–{VIDEO_MAX_SECONDS} 秒，實際長度以語音為準</span>
+              </div>
+            </div>
+            <div>
+              <Label className="mb-1.5 block text-sm">語音</Label>
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                {VOICE_SOURCE_OPTS.map(o => (
+                  <label key={o.value} className="flex items-center gap-1.5 cursor-pointer text-sm">
+                    <input
+                      type="radio"
+                      name="one-click-voice-source"
+                      checked={voiceSource === o.value}
+                      onChange={() => setVoiceSource(o.value)}
+                      disabled={status === 'loading'}
+                      className="h-3.5 w-3.5 accent-primary cursor-pointer"
+                    />
+                    {o.label}
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground mt-1">
+                {voiceSource === 'tts'
+                  ? 'HeadTTS 沿用左側旁白欄的聲音、語速與停頓設定。'
+                  : '旁白寫好後照英文行錄音再上傳，會自動對齊字幕並配鏡頭。'}
+              </p>
+            </div>
+          </div>
+
+          {/* 上傳模式：旁白寫好了，等錄音 */}
+          {awaitingUpload && (
+            <div className="rounded-xl border border-primary/30 bg-primary/5 p-3 flex flex-col gap-2 text-xs leading-relaxed">
+              <p className="text-sm font-medium">旁白已填入左側旁白欄，請錄音後上傳</p>
+              <p className="text-muted-foreground">
+                只唸英文行，中文行只當字幕。也可以先關掉這個視窗，之後在左側旁白欄上傳，一樣會自動配鏡頭；重新整理頁面後就要改用「AI 配鏡頭」。
+              </p>
+              <div className="flex gap-2">
+                <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleCopyScript} disabled={status === 'loading'}>
+                  <Copy className="h-3.5 w-3.5" />{copied ? '已複製' : '複製英文稿'}
+                </Button>
+                <label className={`flex-1 h-8 px-2 text-xs flex items-center justify-center gap-1.5 rounded-md bg-primary text-primary-foreground font-medium ${status === 'loading' ? 'opacity-60 pointer-events-none' : 'cursor-pointer hover:opacity-90'}`}>
+                  {status === 'loading'
+                    ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{loadingText}</>
+                    : <><Upload className="h-3.5 w-3.5" />上傳語音（mp3／wav／m4a）</>}
+                  <input
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={e => {
+                      const file = e.target.files?.[0]
+                      e.target.value = ''
+                      if (file) handleUpload(file)
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+
           {/* Status messages */}
           {status === 'error' && (
             <div className="flex items-start gap-2 rounded-lg bg-destructive/10 border border-destructive/20 p-3 text-destructive text-xs">
@@ -291,9 +433,12 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
             </div>
           )}
           {status === 'success' && (
-            <div className="flex items-center gap-2 rounded-lg bg-green-500/10 border border-green-500/20 p-3 text-green-600 dark:text-green-400 text-xs">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
-              <span>已填入左側旁白欄、時間軸字幕（草稿時間）與鏡頭路徑</span>
+            <div className="flex items-start gap-2 rounded-lg bg-green-500/10 border border-green-500/20 p-3 text-green-600 dark:text-green-400 text-xs">
+              <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+              <div className="flex flex-col gap-1">
+                <span>完成：旁白與字幕已配上語音。按播放預覽，滿意再從工具列匯出。</span>
+                {notice && <span className="whitespace-pre-line text-foreground/70">{notice}</span>}
+              </div>
             </div>
           )}
 
@@ -303,14 +448,14 @@ export default function AiGeneratePanel({ image, onNarration, onCamera, onClose 
           {/* Generate button */}
           {status === 'success' ? (
             <Button className="w-full h-10 text-sm font-semibold" onClick={handleClose}>完成</Button>
-          ) : (
+          ) : !awaitingUpload && (
             <Button className="w-full h-10 text-sm font-semibold"
               onClick={handleGenerate}
               disabled={status === 'loading' || !image}>
               {status === 'loading' ? (
                 <><Loader2 className="h-4 w-4 animate-spin" />{loadingText}</>
               ) : (
-                <><Sparkles className="h-4 w-4" />{image ? '自動產生旁白與鏡頭' : '請先上傳圖片'}</>
+                <><Sparkles className="h-4 w-4" />{image ? '一鍵產生影片' : '請先上傳圖片'}</>
               )}
             </Button>
           )}

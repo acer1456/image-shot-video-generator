@@ -12,8 +12,8 @@ import { CarouselPanel } from '@/components/panel/CarouselPanel'
 import { CarouselNotesPanel } from '@/components/panel/CarouselNotesPanel'
 import { CarouselTextChatPanel } from '@/components/panel/CarouselTextChatPanel'
 import { CarouselPastePanel } from '@/components/panel/CarouselPastePanel'
-import { NarrationSidebar } from '@/components/panel/NarrationSidebar'
-import type { NarrationAICameraResult, NarrationAIStoryResult } from '@/components/panel/NarrationAIPanel'
+import { NarrationSidebar, type NarrationSidebarHandle } from '@/components/panel/NarrationSidebar'
+import type { NarrationAICameraResult, NarrationAIStoryResult, StoryArtwork } from '@/components/panel/NarrationAIPanel'
 import { ImmersiveOverlay } from '@/components/ImmersiveOverlay'
 import { Button } from '@/components/ui/button'
 import { useAppStore, normalizePoint } from '@/hooks/useAppStore'
@@ -22,7 +22,8 @@ import { useHistory } from '@/hooks/useHistory'
 import { useProjectIO } from '@/hooks/useProjectIO'
 import { useVideoRender } from '@/hooks/useVideoRender'
 import { CAROUSEL_OUTPUT, useCarouselSlides } from '@/hooks/useCarouselSlides'
-import type { CameraPoint, CaptionData, DragState, EditorMode, ImageOverlay, MosaicStroke, NarrationTrack, SubtitleCue, SubtitleStyle } from '@/types'
+import type { CameraPoint, CaptionData, DragState, EditorMode, ImageBox, ImageOverlay, LineSpan, MosaicStroke, NarrationTrack, SubtitleCue, SubtitleStyle } from '@/types'
+import { beatsToCameraPoints } from '@/lib/cameraTemplates'
 import { fileToOverlayDataUrl, getOverlayImage, pruneOverlayImageCache } from '@/lib/overlays'
 import { OUTPUT_W, clamp, normalizeProjectName, nextFrame } from '@/lib/utils'
 import { composeFrame, drawChrome, sceneDuration, timeOfPoint, type Scene } from '@/lib/canvas'
@@ -43,6 +44,10 @@ function AppInner() {
   const currentTimeRef = useRef(0)
   const previewCancelRef = useRef(false)
   const timelinePanelRef = useRef<TimelinePanelHandle>(null)
+  const narrationSidebarRef = useRef<NarrationSidebarHandle>(null)
+  // 一鍵影片：AI 每句選好的框，等語音有真實時間才換成鏡頭；只用一次，之後重配語音不會蓋掉手調的鏡頭
+  // shortcut: 只放記憶體，重新整理就沒了（改用「AI 配鏡頭」補）；要保留再存進專案檔
+  const pendingLineBoxesRef = useRef<ImageBox[] | null>(null)
   const [snapGuide, setSnapGuide] = useState({ x: false, y: false })
   const [forceRedraw, setForceRedraw] = useState(0)
   const [currentTime, setCurrentTime] = useState(0)
@@ -50,6 +55,8 @@ function AppInner() {
   const [isImmersiveLeaving, setIsImmersiveLeaving] = useState(false)
   const [isAiPanelOpen, setIsAiPanelOpen] = useState(false)
   const [isMasterworkPickerOpen, setIsMasterworkPickerOpen] = useState(false)
+  // 名畫庫選的畫作資訊，給一鍵影片預填；換成別的圖或載入專案就清掉
+  const [artwork, setArtwork] = useState<StoryArtwork | null>(null)
   const [activeCaptionIndex, setActiveCaptionIndex] = useState(0)
   const [isTimelineExpanded, setIsTimelineExpanded] = useState(false)
   const [narrationTrack, setNarrationTrack] = useState<NarrationTrack | null>(null)
@@ -457,8 +464,9 @@ function AppInner() {
     triggerRedraw()
   }, [store, triggerRedraw])
 
-  // 工具列 AI：中英旁白填入左側旁白欄＋時間軸草稿字幕（不放鏡頭字幕）；鏡頭另由 handleNarrationAiCameraApply 套用
-  const handleAiNarration = useCallback((narrationText: string, cues: SubtitleCue[]) => {
+  // 工具列一鍵影片：中英旁白填入左側旁白欄＋時間軸草稿字幕（不放鏡頭字幕）；每句的框等語音完成再由 handleNarrationTimed 換成鏡頭
+  const handleAiNarration = useCallback((narrationText: string, cues: SubtitleCue[], lineBoxes: ImageBox[]) => {
+    pendingLineBoxesRef.current = lineBoxes
     setNarrationInputText(narrationText)
     setSubtitleCues(cues)
     setActiveSubtitleId(cues[0]?.id ?? null)
@@ -504,11 +512,23 @@ function AppInner() {
   }, [store, triggerRedraw])
 
   const handleNarrationAiStoryApply = useCallback((result: NarrationAIStoryResult) => {
+    // 旁白欄的 AI 換了一份新稿：之前一鍵影片留下的框屬於舊稿
+    pendingLineBoxesRef.current = null
     setNarrationInputText(result.narrationInputText)
   }, [])
 
+  const applyCameraPoints = useCallback((newPoints: CameraPoint[]) => {
+    store.setPoints(newPoints)
+    store.setActiveIndex(newPoints.length ? 0 : -1)
+    store.setActiveTab('camera')
+    currentTimeRef.current = 0
+    setCurrentTime(0)
+    timelinePanelRef.current?.setTimeCursor(0)
+    triggerRedraw()
+  }, [store, triggerRedraw])
+
   const handleNarrationAiCameraApply = useCallback((result: NarrationAICameraResult) => {
-    const newPoints = result.points.map(point => {
+    applyCameraPoints(result.points.map(point => {
       const rawPoint = {
         x: point.x,
         y: point.y,
@@ -524,15 +544,26 @@ function AppInner() {
         },
       } as unknown as Parameters<typeof normalizePoint>[0]
       return normalizePoint(rawPoint)
-    })
-    store.setPoints(newPoints)
-    store.setActiveIndex(newPoints.length ? 0 : -1)
-    store.setActiveTab('camera')
-    currentTimeRef.current = 0
-    setCurrentTime(0)
-    timelinePanelRef.current?.setTimeCursor(0)
-    triggerRedraw()
-  }, [store, triggerRedraw])
+    }))
+  }, [applyCameraPoints])
+
+  // 語音有了真實時間（旁白欄 TTS／上傳對齊，或一鍵影片呼叫的同一套）→ 把待用的框換成鏡頭
+  const handleNarrationTimed = useCallback((spans: LineSpan[], audioEnd: number) => {
+    const boxes = pendingLineBoxesRef.current
+    if (!boxes || !store.image) return ''
+    pendingLineBoxesRef.current = null
+    if (boxes.length !== spans.length) {
+      return '旁白句數和 AI 選景對不上（稿子增刪過句子？），鏡頭沒有自動配，可以用「AI 配鏡頭」補'
+    }
+    applyCameraPoints(beatsToCameraPoints(store.image, boxes, spans, audioEnd))
+    return '已依 AI 選景配好鏡頭'
+  }, [applyCameraPoints, store.image])
+
+  // 換圖或載入專案：名畫資訊和待用的框都屬於舊的圖
+  const forgetArtwork = useCallback((next: StoryArtwork | null = null) => {
+    setArtwork(next)
+    pendingLineBoxesRef.current = null
+  }, [])
 
   const handleReorderPoints = useCallback((newPoints: CameraPoint[], newActiveIndex: number) => {
     store.reorderPoints(newPoints, newActiveIndex)
@@ -763,9 +794,9 @@ function AppInner() {
         fileInputRef={fileInputRef as React.RefObject<HTMLInputElement>}
         loadProjectInputRef={loadProjectInputRef as React.RefObject<HTMLInputElement>}
         onProjectNameChange={name => store.setProjectName(normalizeProjectName(name))}
-        onImageFile={file => store.loadImageFile(file, !store.image, store.imageUrl)}
+        onImageFile={file => { forgetArtwork(); store.loadImageFile(file, !store.image, store.imageUrl) }}
         onOverlayImageFile={handleOverlayImageFile}
-        onLoadFile={loadProject}
+        onLoadFile={file => { forgetArtwork(); void loadProject(file) }}
         onOpenMasterworkPicker={() => setIsMasterworkPickerOpen(true)}
         onOpenAiPanel={() => setIsAiPanelOpen(true)}
         onRenderVideo={renderVideo}
@@ -781,6 +812,8 @@ function AppInner() {
       <div className="flex flex-1 min-h-0 flex-col overflow-y-auto lg:overflow-hidden p-2 gap-2">
         <div className="flex flex-col lg:flex-row flex-1 lg:min-h-0 gap-2">
           {!isCarousel && <NarrationSidebar
+            ref={narrationSidebarRef}
+            onNarrationTimed={handleNarrationTimed}
             track={narrationTrack}
             onTrackChange={handleNarrationTrackChange}
             subtitleCues={subtitleCues}
@@ -833,6 +866,8 @@ function AppInner() {
               triggerRedraw()
             }}
             onMosaicPaintModeChange={setIsMosaicPaintMode}
+            hasMosaic={mosaicStrokes.length > 0}
+            onClearMosaic={() => { setMosaicStrokes([]); triggerRedraw() }}
             safeAreaVisibility={store.safeAreaVisibility}
             onSafeAreaChange={(key, val) => { store.setSafeAreaVisibility({ ...store.safeAreaVisibility, [key]: val }); triggerRedraw() }}
             showPlatformPreview={!isCarousel}
@@ -958,8 +993,9 @@ function AppInner() {
       {isAiPanelOpen && (
         <AiGeneratePanel
           image={store.image}
+          artwork={artwork}
+          narration={narrationSidebarRef}
           onNarration={handleAiNarration}
-          onCamera={handleNarrationAiCameraApply}
           onClose={() => setIsAiPanelOpen(false)}
         />
       )}
@@ -967,7 +1003,10 @@ function AppInner() {
       <MasterworkPickerModal
         open={isMasterworkPickerOpen}
         onClose={() => setIsMasterworkPickerOpen(false)}
-        onSelectImage={(url, title) => loadImageFromUrl(url, title)}
+        onSelectImage={art => {
+          forgetArtwork({ title: art.title, artist: art.artist, year: art.year, location: art.location })
+          void loadImageFromUrl(art.imageUrl, art.title)
+        }}
       />
 
       {isImmersiveMode && (

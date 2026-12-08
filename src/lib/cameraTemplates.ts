@@ -1,5 +1,63 @@
-import type { CameraPoint } from '@/types'
+import type { CameraPoint, ImageBox, LineSpan } from '@/types'
 import { normalizePoint } from '@/hooks/useAppStore'
+import { boxToPoint } from '@/lib/canvas'
+import { VIDEO_MAX_SECONDS } from '@/lib/utils'
+
+type CameraPos = { x: number; y: number; zoom: number }
+
+export function isSameCamera(a: CameraPos | null, b: CameraPos) {
+  if (!a) return false
+  return Math.abs(a.x - b.x) < 0.015 && Math.abs(a.y - b.y) < 0.015 && Math.abs(a.zoom - b.zoom) < 0.08
+}
+
+const MIN_SHOT_SECONDS = 1     // 比這短的鏡頭直接略過，畫面停在前一個，避免一閃而過
+const MAX_MOVE_SECONDS = 1.8
+const END_TAIL_SECONDS = 1     // 語音講完後停在最後一個鏡頭的留白
+const MAX_HOLD_SECONDS = 20    // normalizePoint 的停留上限；更長的鏡頭在原地補點接著停
+
+/**
+ * 一鍵影片：每句旁白的取景框 × 該句語音的真實時間 → 鏡頭點。
+ * 框相同的連續句共用一個鏡頭；換鏡頭時從上一句講完（句間停頓）開始移動，新句開口後很快到位。
+ * 最後停到語音結束再留白一下，但總長不超過 maxSeconds（語音本身更長時不剪語音）。
+ */
+export function beatsToCameraPoints(
+  image: { width: number; height: number },
+  boxes: ImageBox[],
+  spans: LineSpan[],
+  audioEnd: number,
+  maxSeconds = VIDEO_MAX_SECONDS,
+): CameraPoint[] {
+  const end = Math.max(audioEnd, Math.min(audioEnd + END_TAIL_SECONDS, maxSeconds))
+  const shots: Array<{ target: CameraPos; start: number }> = []
+  boxes.forEach((box, i) => {
+    const target = boxToPoint(image, box)
+    if (isSameCamera(shots[shots.length - 1]?.target ?? null, target)) return
+    shots.push({ target, start: i === 0 ? 0 : spans[i - 1].end })
+  })
+  const kept: typeof shots = []
+  shots.forEach((shot, k) => {
+    const prev = kept[kept.length - 1]
+    // 略過太短的鏡頭後，前後可能變成同一個框，也一併合併
+    if (prev && ((shots[k + 1]?.start ?? end) - shot.start < MIN_SHOT_SECONDS || isSameCamera(prev.target, shot.target))) return
+    kept.push(shot)
+  })
+
+  const points: CameraPoint[] = []
+  kept.forEach((shot, k) => {
+    let left = Math.max(0.2, (kept[k + 1]?.start ?? end) - shot.start)
+    let move = k === 0 ? 0.1 : Math.min(MAX_MOVE_SECONDS, Math.max(0.6, left * 0.45))
+    let kind: CameraPoint['move'] = k === 0 ? 'jump' : 'slide'
+    do {
+      const hold = Math.max(0, Math.min(left - move, MAX_HOLD_SECONDS))
+      // 不給 caption：鏡頭字幕預設空白，旁白只走時間軸字幕
+      points.push(normalizePoint({ ...shot.target, move: kind, moveDuration: move, holdDuration: hold }))
+      left -= move + hold
+      move = 0.1
+      kind = 'slide'
+    } while (left > 0.05)
+  })
+  return points
+}
 
 export interface CameraTemplate {
   id: string

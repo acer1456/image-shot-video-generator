@@ -2,7 +2,7 @@
 // ponytail: 只驗剪一刀這條純邏輯，音訊不進瀏覽器也能算
 import assert from 'node:assert'
 import test from 'node:test'
-import { buildDraftSubtitleCues, isDraftCue, parseNarrationInput, splitNarrationAt } from './narration'
+import { buildDraftSubtitleCues, getTtsLineSpans, isDraftCue, parseNarrationInput, splitNarrationAt } from './narration'
 import type { NarrationTrack } from '@/types'
 
 const RATE = 100
@@ -73,4 +73,25 @@ test('AI 旁白草稿字幕：中文掛回所屬英文行、時間遞增、全�
   assert.equal(cues[cues.length - 1].text, 'Look closer.')
   assert.equal(cues[cues.length - 1].translation, '再看仔細一點。')
   for (let i = 1; i < cues.length; i++) assert.ok(cues[i].startTime >= cues[i - 1].startTime + cues[i - 1].duration)
+})
+
+test('TTS 每句起訖：一句被句號切成兩段也算同一句，句間停頓不算進句子', () => {
+  const seg = (startTime: number, duration: number) => ({
+    id: `s${startTime}`, text: '', startTime, duration, pauseAfterMs: 0, wordStartIndex: 0, wordEndIndex: 0,
+  })
+  const { lines } = parseNarrationInput('Hello there. How are you?\n你好嗎？\nFine.\n很好。')
+  const spans = getTtsLineSpans(track({
+    startTime: 1, pauseIntensity: 1,
+    segments: [seg(0, 1), seg(1.2, 1.3), seg(3, 0.8)],
+  }), lines)
+  assert.deepEqual(spans, [{ start: 1, end: 3.5 }, { start: 4, end: 4.8 }])
+})
+
+test('TTS 每句起訖：語音片段比句子少就回空陣列（當成句數不符）', () => {
+  const { lines } = parseNarrationInput('One.\nTwo.')
+  const spans = getTtsLineSpans(track({
+    pauseIntensity: 1,
+    segments: [{ id: 's', text: '', startTime: 0, duration: 1, pauseAfterMs: 0, wordStartIndex: 0, wordEndIndex: 0 }],
+  }), lines)
+  assert.deepEqual(spans, [])
 })
